@@ -350,6 +350,25 @@ static void wait_previous_flip()
     }
 }
 
+/*
+ * The blob does not look at the acquire fences: wait for the buffers it is going to read (the
+ * layers it composes, and the client target when SurfaceFlinger composed something).
+ */
+static void wait_frame_fences(hwc_display_contents_1_t* d, bool rotated)
+{
+    if (!d || !hwc_wait_frame_fences()) return;
+    ATRACE_NAME("hwc_wait_frame_fences");
+    for (size_t i = 0; i < d->numHwLayers; i++) {
+        hwc_layer_1_t* l = &d->hwLayers[i];
+        if (l->acquireFenceFd < 0) continue;
+        if (l->compositionType == HWC_OVERLAY
+                || (l->compositionType == HWC_FRAMEBUFFER_TARGET && !rotated)) {
+            if (sync_wait(l->acquireFenceFd, 100) < 0 && errno == ETIME)
+                ALOGW("layer %zu not ready after 100 ms", i);
+        }
+    }
+}
+
 static int hwc_set(struct hwc_composer_device_1 *dev,
                 size_t numDisplays, hwc_display_contents_1_t** displays)
 {
@@ -413,6 +432,7 @@ static int hwc_set(struct hwc_composer_device_1 *dev,
     }
     if(ctx->baseComposer)
     {
+        if (numDisplays > 0) wait_frame_fences(displays[0], rotated);
         if (rotated) wait_previous_flip();
         status = ctx->baseComposer->set(&ctx->device, numRestDisplays, displays);
         if (rotated) sLastFlipNs = hwc_now_ns();

@@ -62,7 +62,9 @@ static void* padded_new(size_t size)
  * type, which is 3D in SurfaceFlinger's thread at flip time, so the 2D engine (used by
  * libHWComposerGC) kept writing into the buffer already on the (video-mode) panel: black bands
  * and squares over video. Both engines are stalled now. persist.hwc.flip_stall: 0 = off,
- * 1 = current engine only, 2 = 3D and 2D (default);
+ * 1 = current engine only, 2 = 3D and 2D, 3 = 2D only (default). The 3D stall also waits for
+ * everything the apps have queued, such as their next frame; hwc_set() waits for the fences of
+ * the buffers of this frame instead.
  * debug.hwc.ioctl.log=N logs ioctl requests (N per second, until set back to 0).
  */
 typedef int (*ioctl_fn)(int, int, ...);
@@ -74,7 +76,7 @@ typedef int (*gc_hwtype_get_fn)(void*, int*);
 static gc_hwtype_set_fn sGcSetType;
 static gc_hwtype_get_fn sGcGetType;
 /* gceHARDWARE_TYPE: 1 = 3D, 2 = 2D. persist.hwc.flip_stall: 0 = off, 1 = current engine only
- * (old behaviour), 2 = both the 3D and the 2D engine (default). */
+ * (old behaviour), 2 = both the 3D and the 2D engine, 3 = the 2D engine (default). */
 static void stall_engines(int mode)
 {
     if (mode < 2 || !sGcSetType || !sGcGetType) {
@@ -85,8 +87,12 @@ static void stall_engines(int mode)
     sGcGetType(NULL, &cur);
     static int sLogged = 0;
     if (sLogged < 3) { sLogged++; ALOGI("flip stall: current hardware type %d", cur); }
-    sGcSetType(NULL, 1); sGcCommit(NULL, 1);
-    sGcSetType(NULL, 2); sGcCommit(NULL, 1);
+    if (mode == 2) {
+        sGcSetType(NULL, 1);
+        sGcCommit(NULL, 1);
+    }
+    sGcSetType(NULL, 2);
+    sGcCommit(NULL, 1);
     sGcSetType(NULL, cur);
 }
 static int sStall = -1;
@@ -137,7 +143,7 @@ static int stalled_ioctl(ioctl_fn real, const char* who, int fd, int req, void* 
     static int64_t sStallCheck = 0;
     if (sStall < 0 || now - sStallCheck > 1000000000LL) {
         sStallCheck = now;
-        sStall = property_get_int32("persist.hwc.flip_stall", 2);
+        sStall = property_get_int32("persist.hwc.flip_stall", 3);
     }
     if (sStall && sGcCommit && is_fb_flip(req))
         stall_engines(sStall);
@@ -156,6 +162,11 @@ static int stalled_ioctl(ioctl_fn real, const char* who, int fd, int req, void* 
         pthread_mutex_unlock(&sFenceLock);
     }
     return ret;
+}
+
+bool hwc_wait_frame_fences()
+{
+    return sStall < 0 || sStall == 3;
 }
 
 int hwc_take_flip_fence()

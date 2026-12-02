@@ -22,6 +22,9 @@ void hwc_compat_install();
 /* Release fence of the framebuffer flipped two flips ago (signals once the latest flip replaced it
  * on the panel); -1 if none. Caller closes. */
 int hwc_take_flip_fence();
+/* True when the framebuffer flipped two flips ago is still on screen (the last flip has not been
+ * latched yet), i.e. hwc_take_flip_fence() would have to be waited for. */
+bool hwc_prev_flip_pending();
 /* The buffers of a frame have to be waited for before the blob uses them (flip stall mode 3). */
 bool hwc_wait_frame_fences();
 

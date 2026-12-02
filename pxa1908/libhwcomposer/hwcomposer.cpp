@@ -2,6 +2,7 @@
 #include <sync/sync.h>
 #include <time.h>
 #include <sys/ioctl.h>
+#include <pthread.h>
 /*
  * Copyright (C) 2016 The CyanogenMod Project
  *               2017 The LineageOS Project
@@ -326,6 +327,56 @@ static bool flip_guard_enabled()
     return v[0] != '0';
 }
 
+/*
+ * Late frame recovery. When the previous flip is still pending at hwc_set, composing now means
+ * waiting for it to be latched and posting this frame after that vsync, which then makes the next
+ * hwc_set wait again: one late frame kept the display a frame behind (and SurfaceFlinger's main
+ * thread blocked ~10 ms per frame) for the rest of an animation. Unless the 2D engine itself is
+ * the bottleneck (last composition longer than LATE_SKIP_MAX_COMPOSE_NS), such a frame is not
+ * composed and SurfaceFlinger composes again at the next vsync. persist.hwc.late_skip=0: wait.
+ */
+#define LATE_SKIP_MAX_COMPOSE_NS 6000000LL
+static int64_t sLastComposeNs = 0;
+
+static bool late_skip_enabled()
+{
+    static int sSkip = -1;
+    if (sSkip < 0) sSkip = property_get_bool("persist.hwc.late_skip", true) ? 1 : 0;
+    return sSkip == 1;
+}
+
+static void* invalidate_thread(void* arg)
+{
+    hwc_procs_t* procs = (hwc_procs_t*)arg;
+    procs->invalidate(procs);
+    return NULL;
+}
+
+/* Releases a frame that is not composed: SurfaceFlinger gets its buffers back at once. */
+static void drop_frame(size_t numDisplays, hwc_display_contents_1_t** displays)
+{
+    for (size_t i = 0; i < numDisplays; i++) {
+        hwc_display_contents_1_t* d = displays[i];
+        if (!d) continue;
+        for (size_t j = 0; j < d->numHwLayers; j++) {
+            hwc_layer_1_t* l = &d->hwLayers[j];
+            if (l->acquireFenceFd >= 0) close(l->acquireFenceFd);
+            l->acquireFenceFd = -1;
+            l->releaseFenceFd = -1;
+        }
+        if (d->outbufAcquireFenceFd >= 0) close(d->outbufAcquireFenceFd);
+        d->outbufAcquireFenceFd = -1;
+        d->retireFenceFd = -1;
+    }
+}
+
+static bool only_primary(size_t numDisplays, hwc_display_contents_1_t** displays)
+{
+    for (size_t i = 1; i < numDisplays; i++)
+        if (displays[i] && displays[i]->numHwLayers > 0) return false;
+    return true;
+}
+
 static void wait_previous_flip()
 {
     static int fbFd = -1;
@@ -394,6 +445,20 @@ static int hwc_set(struct hwc_composer_device_1 *dev,
             sSfHeldPrev = sSfHeldNow;
             sSfHeldNow = t0->handle;
         }
+        if (fb_rotate_enabled() && sNumFbSlots == MAX_FB_SLOTS && !needs_client_target(displays[0])
+                && only_primary(numDisplays, displays) && late_skip_enabled() && sLastComposeNs < LATE_SKIP_MAX_COMPOSE_NS
+                && ctx->procs && ctx->procs->invalidate && hwc_prev_flip_pending()) {
+            ATRACE_NAME("hwc_late_skip");
+            drop_frame(numDisplays, displays);
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&th, &attr, invalidate_thread, (void*)ctx->procs) != 0)
+                ctx->procs->invalidate(ctx->procs);
+            pthread_attr_destroy(&attr);
+            return 0;
+        }
         if (fb_rotate_enabled() && sNumFbSlots == MAX_FB_SLOTS && !needs_client_target(displays[0])) {
             buffer_handle_t sfHeld = t0->handle;
             /* HWC-only frames rotate between the slot SurfaceFlinger holds and the one it
@@ -434,8 +499,10 @@ static int hwc_set(struct hwc_composer_device_1 *dev,
     {
         if (numDisplays > 0) wait_frame_fences(displays[0], rotated);
         if (rotated) wait_previous_flip();
+        int64_t composeStart = hwc_now_ns();
         status = ctx->baseComposer->set(&ctx->device, numRestDisplays, displays);
         if (rotated) sLastFlipNs = hwc_now_ns();
+        sLastComposeNs = hwc_now_ns() - composeStart;
     }
     else
     {

@@ -28,6 +28,7 @@
 #include <dlfcn.h>
 #include <stddef.h>
 #include <pthread.h>
+#include <sync/sync.h>
 #include <unistd.h>
 #include <stdarg.h>
 #include <linux/fb.h>
@@ -167,6 +168,14 @@ static int stalled_ioctl(ioctl_fn real, const char* who, int fd, int req, void* 
 bool hwc_wait_frame_fences()
 {
     return sStall < 0 || sStall == 3;
+}
+
+bool hwc_prev_flip_pending()
+{
+    pthread_mutex_lock(&sFenceLock);
+    bool pending = sPrevFlipFence >= 0 && sync_wait(sPrevFlipFence, 0) < 0;
+    pthread_mutex_unlock(&sFenceLock);
+    return pending;
 }
 
 int hwc_take_flip_fence()
